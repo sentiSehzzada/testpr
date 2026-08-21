@@ -1,0 +1,154 @@
+import 'package:cryptography/cryptography.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'package:uuid/uuid.dart';
+
+import '../models/device_model.dart';
+import '../storage/local_database.dart';
+import 'device_identity.dart';
+import 'secure_storage_service.dart';
+import 'e2ee/e2ee_initializer.dart';
+import 'e2ee/signal_identity.dart';
+
+class DeviceSecurityState {
+  const DeviceSecurityState({
+    required this.device,
+    required this.identity,
+    required this.database,
+    required this.e2ee,
+  });
+
+  final DeviceModel device;
+  final DeviceIdentity identity;
+  final LocalDatabase database;
+  final E2eeState e2ee;
+}
+
+class DeviceSecurityInitializer {
+  DeviceSecurityInitializer({
+    SecureStorageService? secureStorage,
+  }) : _secureStorage =
+            secureStorage ?? SecureStorageService();
+
+  final SecureStorageService _secureStorage;
+
+  final FlutterSecureStorage _rawStorage =
+      const FlutterSecureStorage(
+    aOptions: AndroidOptions(
+      encryptedSharedPreferences: true,
+    ),
+  );
+
+  Future<DeviceSecurityState> initialize() async {
+    final deviceSecret =
+        await _secureStorage.getOrCreateDeviceSecret();
+
+    final databaseKey =
+        await _secureStorage.getOrCreateDatabaseKey();
+
+    final identity = await DeviceIdentity.loadOrCreate(
+      _rawStorage,
+    );
+
+    final fingerprint = await identity.fingerprint();
+
+    final deviceId = await _getOrCreateDeviceId(
+      deviceSecret,
+    );
+
+    final database = LocalDatabase(
+      databaseKey: databaseKey,
+    );
+
+    await database.database;
+
+    final signalIdentity = await SignalIdentity.loadOrCreate(
+      _secureStorage,
+    );
+
+    final e2ee = await E2eeInitializer().initialize(
+      database: database,
+      identity: signalIdentity,
+    );
+
+    final existing = await database.readDeviceState();
+
+    if (existing != null) {
+      final existingFingerprint =
+          existing['identity_fingerprint'];
+
+      final existingDeviceId =
+          existing['device_id'];
+
+      if (existingFingerprint != fingerprint ||
+          existingDeviceId != deviceId) {
+        await database.close();
+
+        throw StateError(
+          'Local device security state does not match '
+          'stored cryptographic identity.',
+        );
+      }
+    } else {
+      await database.saveDeviceState(
+        deviceId: deviceId,
+        identityFingerprint: fingerprint,
+      );
+    }
+
+    final createdAt = existing?['created_at'];
+
+    final createdAtDate = createdAt is int
+        ? DateTime.fromMillisecondsSinceEpoch(
+            createdAt,
+            isUtc: true,
+          )
+        : DateTime.now().toUtc();
+
+    return DeviceSecurityState(
+      device: DeviceModel(
+        deviceId: deviceId,
+        identityFingerprint: fingerprint,
+        createdAt: createdAtDate,
+      ),
+      identity: identity,
+      database: database,
+      e2ee: e2ee,
+    );
+  }
+
+  Future<String> _getOrCreateDeviceId(
+    String deviceSecret,
+  ) async {
+    final storageKey = 'device_id_v1';
+
+    final existing = await _rawStorage.read(
+      key: storageKey,
+    );
+
+    if (existing != null && existing.isNotEmpty) {
+      return existing;
+    }
+
+    final digest = await Sha256().hash(
+      deviceSecret.codeUnits,
+    );
+
+    final uuid = const Uuid();
+
+    final deviceId = uuid.v5(
+      "6ba7b811-9dad-11d1-80b4-00c04fd430c8",
+      digest.bytes
+          .map(
+            (value) => value.toRadixString(16).padLeft(2, '0'),
+          )
+          .join(),
+    );
+
+    await _rawStorage.write(
+      key: storageKey,
+      value: deviceId,
+    );
+
+    return deviceId;
+  }
+}
